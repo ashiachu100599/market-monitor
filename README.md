@@ -65,6 +65,13 @@ Only your chat id can control the bot; messages from anyone else are ignored.
 
 ---
 
+## Read-only status page (optional)
+Lets Claude (or you) check live data from a browser link.
+1. Railway → your service → **Settings → Networking → Generate Domain**.
+2. Add the variable `STATUS_KEY` with a long random value.
+3. Open `https://<your-domain>/status?key=<STATUS_KEY>`. It shows prices, day change, your levels and recent alerts as JSON.
+It is read-only and never shows your Groww or Telegram keys. Anyone with the full link can read it, so keep it private.
+
 ## Files
 - `monitor.py` — the whole program
 - `test_rules.py` — offline tests for the alert rules (`python test_rules.py`)

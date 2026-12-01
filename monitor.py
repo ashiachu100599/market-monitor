@@ -10,6 +10,7 @@ Live Market Monitor for Indian stocks (NSE) using the Groww Trade API.
 MONITORING ONLY: this program never places, modifies or cancels orders.
 """
 
+import hmac
 import json
 import logging
 import os
@@ -17,6 +18,8 @@ import threading
 import time
 from collections import deque
 from datetime import datetime, time as dtime
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import parse_qs, urlparse
 from zoneinfo import ZoneInfo
 
 import requests
@@ -51,6 +54,8 @@ CLAUDE_MODEL = os.getenv("CLAUDE_MODEL", "claude-sonnet-5-5")
 
 POLL_SECONDS = float(os.getenv("POLL_SECONDS", "5"))
 QUOTE_SECONDS = float(os.getenv("QUOTE_SECONDS", "60"))
+STATUS_KEY = os.getenv("STATUS_KEY", "")                  # enables the read-only /status page
+PORT = int(os.getenv("PORT", "8080"))                     # Railway sets PORT automatically
 DATA_DIR = os.getenv("DATA_DIR", "./data")
 STATE_FILE = os.path.join(DATA_DIR, "state.json")
 
@@ -358,9 +363,85 @@ class Monitor:
         self.groww = Groww()
         self.rules = Rules(self.state)
         self.prices = {}
+        self.price_time = None
         self.last_quote = 0.0
         self.open_sent = None
         self.close_sent = None
+        self.last_error = ""
+        self.last_error_at = None
+        self.alerts = deque(maxlen=50)   # recent alerts for the status page
+
+    def note_error(self, e):
+        self.last_error = str(e)
+        self.last_error_at = now_ist()
+
+    def snapshot(self):
+        """Read-only data for the /status page. Never includes keys or tokens."""
+        rows = []
+        for s in self.symbols():
+            q = self.rules.quotes.get(s) or {}
+            o = q.get("ohlc") or {}
+            lv = self.state["levels"].get(s, {})
+            rows.append({
+                "symbol": s,
+                "ltp": self.prices.get(s),
+                "day_change_perc": q.get("day_change_perc"),
+                "open": o.get("open"), "high": o.get("high"), "low": o.get("low"),
+                "prev_close": o.get("close"),
+                "volume": q.get("volume"),
+                "week_52_high": q.get("week_52_high"), "week_52_low": q.get("week_52_low"),
+                "stop_loss": lv.get("sl"), "target": lv.get("target"),
+            })
+        t = now_ist()
+        return {
+            "time_ist": t.strftime("%Y-%m-%d %H:%M:%S"),
+            "market_open": is_market_open(t),
+            "prices_as_of_ist": self.price_time.strftime("%H:%M:%S") if self.price_time else None,
+            "paused": self.state["paused"],
+            "watchlist": rows,
+            "recent_alerts": list(self.alerts)[-20:],
+            "last_error": self.last_error or None,
+            "last_error_at_ist": self.last_error_at.strftime("%H:%M:%S") if self.last_error_at else None,
+            "settings": self.state["settings"],
+            "note": "Read-only monitoring data. Not investment advice.",
+        }
+
+    def start_web(self):
+        monitor = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def _send(self, code, body, ctype="application/json"):
+                data = body.encode()
+                self.send_response(code)
+                self.send_header("Content-Type", ctype + "; charset=utf-8")
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+            def do_GET(self):
+                u = urlparse(self.path)
+                if u.path in ("/", "/health"):
+                    return self._send(200, '{"ok": true}')
+                if u.path == "/status":
+                    key = (parse_qs(u.query).get("key") or [""])[0]
+                    if not STATUS_KEY or not hmac.compare_digest(key, STATUS_KEY):
+                        return self._send(403, '{"error": "forbidden"}')
+                    try:
+                        with monitor.state.lock:
+                            body = json.dumps(monitor.snapshot(), indent=1, default=str)
+                    except Exception as e:
+                        return self._send(500, json.dumps({"error": str(e)}))
+                    return self._send(200, body)
+                self._send(404, '{"error": "not found"}')
+
+            def log_message(self, *args):  # keep logs quiet (and keys out of logs)
+                pass
+
+        server = ThreadingHTTPServer(("0.0.0.0", PORT), Handler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        log.info("Status page listening on port %s (%s)", PORT,
+                 "enabled" if STATUS_KEY else "disabled: set STATUS_KEY")
 
     # ---- helpers ----
     def symbols(self):
@@ -397,6 +478,8 @@ class Monitor:
             lines.append(f"{s}: {ptxt} {dtxt}{extra}")
         if not is_market_open(now_ist()):
             lines.append("Market is closed; prices are from the last session.")
+        if self.last_error and not self.prices:
+            lines.append(f"⚠️ Can't get prices from Groww: {self.last_error}")
         return "\n".join(lines)
 
     # ---- commands ----
@@ -509,6 +592,7 @@ class Monitor:
                     self.prices.setdefault(s, float(lp))
             except Exception as e:
                 log.warning("quote %s failed: %s", s, e)
+                self.note_error(e)
 
     def tick(self):
         t = now_ist()
@@ -516,15 +600,20 @@ class Monitor:
         self.refresh_quotes()
         prices = self.groww.ltp(self.symbols())
         self.prices.update(prices)
+        if prices:
+            self.price_time = t
+            self.last_error = ""
         if self.state["paused"]:
             return
         for sym, p in prices.items():
             for a in self.rules.check(sym, p, t):
                 log.info("ALERT %s", a)
+                self.alerts.append({"time_ist": t.strftime("%Y-%m-%d %H:%M"), "symbol": sym, "text": a})
                 self.tg.send(a)
                 self.explain_async(sym, a)
 
     def run(self):
+        self.start_web()
         threading.Thread(target=self.bot_loop, daemon=True).start()
         self.tg.send("✅ Market monitor started. Send /help for commands.")
         errors = 0
@@ -548,8 +637,10 @@ class Monitor:
                     time.sleep(20)
             except Exception as e:
                 errors += 1
-                log.exception("loop error: %s", e)
-                self.groww.api = None  # force re-login
+                self.note_error(e)
+                log.warning("loop error (%d): %s", errors, e)
+                if errors % 10 == 1:
+                    self.groww.api = None  # re-login now and then, not on every error
                 if errors in (3, 30):
                     self.tg.send(f"⚠️ Monitor is having trouble getting data: {e}")
                 time.sleep(min(60, 5 * errors))
